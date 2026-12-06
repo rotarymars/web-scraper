@@ -396,10 +396,16 @@ static bool isOpaqueBinaryType(std::string_view ct) {
     return false;
 }
 
+// Largest response body kept in memory.  Responses may arrive compressed, and
+// a small compressed body can inflate to gigabytes within the timeout; past
+// this size the transfer stops and links are taken from what arrived.
+static constexpr std::size_t MAX_BODY_BYTES = 64u << 20;
+
 struct FetchState {
     CURL*       curl = nullptr;
     std::string body;
     std::string skippedType;   // set when the body was refused
+    bool        truncated = false;
 };
 
 static size_t curlWrite(char* ptr, size_t size, size_t nmemb, void* userdata) {
@@ -411,8 +417,14 @@ static size_t curlWrite(char* ptr, size_t size, size_t nmemb, void* userdata) {
         st->skippedType = ct;
         return 0;   // abort the transfer
     }
-    st->body.append(ptr, size * nmemb);
-    return size * nmemb;
+    const std::size_t n = size * nmemb;
+    if (st->body.size() + n > MAX_BODY_BYTES) {
+        st->body.append(ptr, MAX_BODY_BYTES - st->body.size());
+        st->truncated = true;
+        return 0;   // abort the transfer
+    }
+    st->body.append(ptr, n);
+    return n;
 }
 
 /// One libcurl handle per worker thread, reused for every fetch so that
@@ -456,6 +468,12 @@ static FetchOutcome fetchUrl(const std::string& url, long timeout = 10) {
     CURLcode res = curl_easy_perform(curl);
 
     if (!st.skippedType.empty()) return {"", std::move(st.skippedType)};
+    if (st.truncated) {
+        std::string msg = "    Body of " + url + " exceeds " + std::to_string(MAX_BODY_BYTES >> 20) +
+                          " MB; using the first " + std::to_string(MAX_BODY_BYTES >> 20) + " MB\n";
+        std::cerr << msg;
+        return {std::move(st.body), ""};
+    }
     if (res != CURLE_OK) {
         std::string msg = "    Error fetching " + url + ": " + curl_easy_strerror(res) + '\n';
         std::cerr << msg;
