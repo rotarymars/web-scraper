@@ -42,7 +42,12 @@ urls/visited/<seq>.zip   every URL that has been crawled
 urls/queue/<seq>.zip     every URL that has been discovered
 ```
 
-Each zip holds a single `urls.txt`, one URL per line. A URL is *pending* when it
+Each zip holds a single `urls.txt`, one URL per line.
+
+Chunks placed in `urls-recovered/queue/` or `urls-recovered/visited/` are
+appended to the store, as its newest chunks, by the next workflow run. That is
+how URLs restored from git history are fed back in without racing a run that
+is already in progress. A URL is *pending* when it
 appears in `queue/` but not in `visited/`; nothing is ever deleted to represent
 progress.
 
@@ -53,16 +58,25 @@ cost roughly 8.5x more, because git cannot delta already-compressed data. The CI
 workflow enforces this with a step that fails the run if any tracked chunk was
 modified or deleted.
 
-Deduplication is by 64-bit hash rather than by storing the strings, so ~35M URLs
-cost about 600 MB of RAM instead of ~6 GB. At that size the chance of any
-collision is about 3e-5, which would silently skip one URL — an acceptable trade
+Deduplication is by 64-bit hash rather than by storing the strings. The hashes
+loaded from the chunks are kept sorted and bit-packed at about 5 bytes per URL,
+so ~500M URLs take ~2.6 GB of RAM (peak ~4.5 GB while loading), and the store
+loads on every core in a minute or two. At that size the chance of any
+collision is about 7e-3, which would silently skip one URL — an acceptable trade
 for a crawler. See `url_store.hpp` for the details.
 
 `state/scraper_state.dat` holds only the cumulative counters and the seed URL;
 `scraper_results.txt` is a human-readable summary written at the end of a run.
 
-URLs longer than 8192 characters are truncated, since link extraction is
-regex-shaped and very long inputs risk a stack overflow.
+## Crawling
+
+Up to `--workers` fetches are in flight at once; a new one starts as soon as
+any finishes, and each worker reuses its connection to a host. Links are read
+the way a browser reads them: `&amp;` and other character references are
+decoded and line breaks inside an `href` are dropped. Bodies that cannot
+contain links (images other than SVG, audio, video, fonts, archives) are not
+downloaded, but their URLs are still recorded as visited. URLs longer than 8192
+characters are skipped.
 
 ## Reading the store
 
@@ -84,7 +98,11 @@ The header comment in `extract_urls.cpp` explains why.
 `.github/workflows/scraper.yml` runs the crawl. Each run dispatches the next one
 as its final step, so the crawl is effectively continuous; the 6-hourly cron is
 only a watchdog that restarts the chain if a run dies before it can hand off. A
-concurrency group ensures two crawls never run at once.
+concurrency group ensures two crawls never run at once, and every run checks
+out the branch tip when it starts, so a run that waited in the queue still
+sees the previous run's chunks. If a push is rejected because the branch moved,
+the run rebuilds its commit on the new tip and renumbers its new chunks after
+the newest ones there; an existing chunk is never overwritten.
 
 To stop it: run the workflow manually with `chain` unchecked for a one-off run,
 or `gh workflow disable scraper.yml` to stop it entirely.
