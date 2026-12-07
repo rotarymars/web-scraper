@@ -59,9 +59,11 @@ workflow enforces this with a step that fails the run if any tracked chunk was
 modified or deleted.
 
 Deduplication is by 64-bit hash rather than by storing the strings. The hashes
-loaded from the chunks are kept sorted and bit-packed at about 5 bytes per URL,
-so ~500M URLs take ~2.6 GB of RAM (peak ~4.5 GB while loading), and the store
-loads on every core in a minute or two. At that size the chance of any
+loaded from the chunks are kept sorted and bit-packed in two indexes: every
+known URL (~5 bytes each) and every visited URL (~6 bytes each, also counted
+among the known). With 513M known and 37M visited URLs that is ~2.9 GB of RAM,
+peaking at ~4.5 GB while loading, and the store loads on every core in a
+minute or two. At that size the chance of any
 collision is about 7e-3, which would silently skip one URL — an acceptable trade
 for a crawler. See `url_store.hpp` for the details.
 
@@ -71,9 +73,10 @@ for a crawler. See `url_store.hpp` for the details.
 ## Crawling
 
 Up to `--workers` fetches are in flight at once; a new one starts as soon as
-any finishes, and each worker reuses its connection to a host. Links are read
-the way a browser reads them: `&amp;` and other character references are
-decoded and line breaks inside an `href` are dropped. Bodies that cannot
+any finishes, and each worker reuses its connection to a host. Character
+references to ASCII characters in links (`&amp;`, `&#38;`, `&#x3D;`, ...) are
+decoded and line breaks inside an `href` are dropped, as a browser would;
+references to other characters are left as written. Bodies that cannot
 contain links (images other than SVG, audio, video, fonts, archives) are not
 downloaded, but their URLs are still recorded as visited. URLs longer than 8192
 characters are skipped.

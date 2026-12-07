@@ -268,7 +268,15 @@ inline void parallelFor(std::size_t n, unsigned threads, F&& fn) {
 
     std::vector<std::thread> pool;
     pool.reserve(threads - 1);
-    for (unsigned w = 1; w < threads; ++w) pool.emplace_back(body, w);
+    for (unsigned w = 1; w < threads; ++w) {
+        try {
+            pool.emplace_back(body, w);
+        } catch (...) {
+            // Out of threads (or memory for one): the workers already running
+            // share the work, rather than std::terminate on unwinding them.
+            break;
+        }
+    }
     body(0);
     for (auto& t : pool) t.join();
     if (error) std::rethrow_exception(error);
@@ -468,13 +476,14 @@ struct ZipFileCloser    { void operator()(zip_file_t* f) const { zip_fclose(f); 
 
 /// Call fn(std::string_view) for every line of the `urls.txt` member of a zip
 /// chunk, without allocating per line.  Empty lines are skipped.  `fn` may
-/// return bool; returning false stops reading.
+/// return bool; returning false stops reading.  Returns false if a read error
+/// cut the chunk short (it is logged; the lines before it were delivered).
 ///
 /// No CR stripping: URLs are exact byte keys and a few genuinely end with CR.
 /// Removing it would silently merge them onto the URL without it.  Chunks are
 /// always written with plain \n.
 template <typename F>
-inline void forEachLineInZip(const fs::path& path, F&& fn) {
+inline bool forEachLineInZip(const fs::path& path, F&& fn) {
     int err = 0;
     std::unique_ptr<zip_t, detail::ZipArchiveCloser> z(zip_open(path.c_str(), ZIP_RDONLY, &err));
     if (!z) throw std::runtime_error("cannot open zip: " + path.string());
@@ -493,13 +502,17 @@ inline void forEachLineInZip(const fs::path& path, F&& fn) {
 
     std::vector<char> buf(std::size_t{4} << 20);
     std::size_t carry = 0;   // bytes of an unfinished line at the front of buf
+    bool complete = true;
     for (;;) {
         if (carry == buf.size()) buf.resize(buf.size() * 2);   // one very long line
         const zip_int64_t n = zip_fread(f.get(), buf.data() + carry, buf.size() - carry);
-        if (n < 0)
+        if (n < 0) {
             std::cerr << "Warning: read error in " << path.string() << ": "
                       << zip_file_strerror(f.get()) << " (rest of chunk skipped)\n";
-        if (n <= 0) break;
+            complete = false;
+            break;
+        }
+        if (n == 0) break;
 
         const char*       p     = buf.data();
         const std::size_t len   = carry + static_cast<std::size_t>(n);
@@ -508,13 +521,14 @@ inline void forEachLineInZip(const fs::path& path, F&& fn) {
             const void* nl = std::memchr(p + start, '\n', len - start);
             if (!nl) break;
             const std::size_t end = static_cast<std::size_t>(static_cast<const char*>(nl) - p);
-            if (end > start && !emit(std::string_view(p + start, end - start))) return;
+            if (end > start && !emit(std::string_view(p + start, end - start))) return true;
             start = end + 1;
         }
         carry = len - start;
         if (carry && start) std::memmove(buf.data(), buf.data() + start, carry);
     }
     if (carry) emit(std::string_view(buf.data(), carry));
+    return complete;
 }
 
 /// Read every line of the `urls.txt` member of a zip chunk.
@@ -672,12 +686,13 @@ private:
             parallelFor(queueChunks_.size(), threads, [&](unsigned t, std::size_t i) {
                 auto& sink = b.sink(t);
                 bool pending = false;   // one pending URL is enough to know
-                forEachLineInZip(queueChunks_[i], [&](std::string_view url) {
+                const bool complete = forEachLineInZip(queueChunks_[i], [&](std::string_view url) {
                     const std::uint64_t h = normalizeHash(hashUrl(url));
                     sink.add(h);
                     if (!pending && !visited.contains(h)) pending = true;
                 });
-                queueHasPending_[i] = pending;
+                // Only a complete read can prove a chunk has nothing pending.
+                queueHasPending_[i] = pending || !complete;
             });
             known_.setBase(b.build(threads, &visited));
         }

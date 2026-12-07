@@ -246,8 +246,10 @@ static std::string decodeCharRefs(std::string_view s) {
     out.reserve(s.size());
     for (std::size_t i = 0; i < s.size();) {
         if (s[i] == '&') {
-            const std::size_t semi = s.find(';', i + 1);
-            if (semi != std::string_view::npos && semi - i <= 9) {
+            // The longest reference decoded is "&#x0000XX;": look no further,
+            // so a run of bare '&'s costs linear time, not quadratic.
+            const std::size_t semi = s.substr(0, i + 10).find(';', i + 1);
+            if (semi != std::string_view::npos) {
                 const int v = charRefValue(s.substr(i + 1, semi - i - 1));
                 if ((v >= 0x20 && v < 0x7F) || v == '\t' || v == '\n' || v == '\r') {
                     out.push_back(static_cast<char>(v));
@@ -289,7 +291,8 @@ static std::string cleanAttributeUrl(std::string_view raw) {
 // pattern's [^"']+ accepts whitespace, so only a quote terminates a match and
 // injecting one would corrupt the markup.  A scanner has no recursion at all,
 // takes an explicit length cap, and is considerably faster.
-static UrlSet extractUrls(const std::string& raw, const std::string& baseUrl) {
+static UrlSet extractUrls(const std::string& raw, const std::string& baseUrl,
+                          bool truncated = false) {
     UrlSet urls;
 
     // Non-ASCII and NUL bytes become spaces: the old icase regex passed them to
@@ -355,10 +358,18 @@ static UrlSet extractUrls(const std::string& raw, const std::string& baseUrl) {
                !(html[j] == '&' && isEscapedTerminator(view, j)))
             ++j;
 
+        // A body cut off at MAX_BODY_BYTES may end mid-URL; that tail is not
+        // the URL the page linked to.
+        if (truncated && j == html.size()) break;
+
         std::size_t rawLen = j - i;
         if (rawLen <= schemeLen || rawLen > MAX_URL_LEN) { i = j; continue; }
 
+        // Raw whitespace already ended the scan, so any tab/LF/CR here came
+        // from a reference such as &#10;.  Drop it, as the attribute pass
+        // does, so both passes agree on the URL.
         std::string u = decodeCharRefs(view.substr(i, rawLen));
+        std::erase_if(u, [](char c) { return c == '\t' || c == '\n' || c == '\r'; });
         // A decoded reference may itself be a terminator (e.g. &#32;).
         std::size_t end = schemeLen;
         while (end < u.size() && !isTerminator(u[end])) ++end;
@@ -438,6 +449,7 @@ struct ThreadCurl {
 struct FetchOutcome {
     std::string body;          // empty on error
     std::string skippedType;   // non-empty when the body was not downloaded
+    bool        truncated = false;   // body is the first MAX_BODY_BYTES only
 };
 
 static FetchOutcome fetchUrl(const std::string& url, long timeout = 10) {
@@ -472,7 +484,7 @@ static FetchOutcome fetchUrl(const std::string& url, long timeout = 10) {
         std::string msg = "    Body of " + url + " exceeds " + std::to_string(MAX_BODY_BYTES >> 20) +
                           " MB; using the first " + std::to_string(MAX_BODY_BYTES >> 20) + " MB\n";
         std::cerr << msg;
-        return {std::move(st.body), ""};
+        return {std::move(st.body), "", true};
     }
     if (res != CURLE_OK) {
         std::string msg = "    Error fetching " + url + ": " + curl_easy_strerror(res) + '\n';
@@ -585,7 +597,9 @@ static ScrapeResult scrape(const std::string& startUrl, std::int64_t maxPages,
                 }
             }
 
-            maxPages = pagesScraped + maxPages;
+            // Saturate rather than overflow on an absurd --max-pages.
+            const std::int64_t room = INT64_MAX - std::max<std::int64_t>(pagesScraped, 0);
+            maxPages = (maxPages > room) ? INT64_MAX : pagesScraped + maxPages;
             std::cout << "  Previous start URL: "    << actualStartUrl << '\n'
                       << "  Pages already scraped: " << pagesScraped   << '\n'
                       << "  URLs visited: "          << visitedCount   << '\n'
@@ -687,7 +701,7 @@ static ScrapeResult scrape(const std::string& startUrl, std::int64_t maxPages,
                 FetchResult r;
                 try {
                     FetchOutcome o = fetchUrl(u);
-                    if (!o.body.empty()) r.found = extractUrls(o.body, u);
+                    if (!o.body.empty()) r.found = extractUrls(o.body, u, o.truncated);
                     r.skippedType = std::move(o.skippedType);
                 } catch (const std::exception& e) {
                     std::cerr << "    Error processing " + u + ": " + e.what() + '\n';
