@@ -11,22 +11,19 @@
 #include <algorithm>
 #include <chrono>
 #include <condition_variable>
+#include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <functional>
-#include <future>
 #include <iostream>
 #include <mutex>
 #include <deque>
 #include <queue>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <unordered_set>
 #include <vector>
-
-#include <fcntl.h>
-#include <sys/wait.h>
-#include <unistd.h>
 
 #include <curl/curl.h>
 
@@ -52,6 +49,18 @@ static const std::string USER_AGENT =
     "AppleWebKit/537.36 (KHTML, like Gecko) "
     "Chrome/58.0.3029.110 Safari/537.3";
 
+// Version written to the state file.  Files without a state_version line were
+// written by the old 32-bit counters (see readState()).
+static constexpr int STATE_VERSION = 2;
+
+// The old state file kept urls_found in a signed 32-bit int, which wrapped, so
+// a legacy value is only the low 32 bits of the real count.  The repository's
+// history of state/scraper_state.dat shows the crawl's counter passing 2^31 on
+// 2026-09-27 (going negative) and 2^32 on 2026-12-03, at about this many pages
+// scraped -- far more than any other crawl a legacy file could come from.
+// Applied once: the new state file stores 64 bits.
+static constexpr std::int64_t LEGACY_URLS_FOUND_WRAPPED_AT_PAGES = 40'150'000;
+
 
 // ── Thread pool ───────────────────────────────────────────────────────────────
 
@@ -67,14 +76,10 @@ public:
         for (auto& t : workers_) t.join();
     }
 
-    template <typename F>
-    auto submit(F&& f) -> std::future<std::invoke_result_t<F>> {
-        using R = std::invoke_result_t<F>;
-        auto task = std::make_shared<std::packaged_task<R()>>(std::forward<F>(f));
-        auto fut  = task->get_future();
-        { std::unique_lock lk(mu_); tasks_.emplace([task] { (*task)(); }); }
+    /// Queue `f` to run on a worker.  `f` must not throw.
+    void post(std::function<void()> f) {
+        { std::unique_lock lk(mu_); tasks_.push(std::move(f)); }
         cv_.notify_one();
-        return fut;
     }
 
 private:
@@ -103,9 +108,10 @@ private:
 //   One "key value" pair per line.
 //
 //   start_url      <url>
-//   pages_scraped  <int>
-//   urls_found     <int>
+//   pages_scraped  <int64>
+//   urls_found     <int64>
 //   elapsed_time   <double>
+//   state_version  2
 //
 // Full URL state lives in urls/ as immutable zip chunks (see url_store.hpp).
 
@@ -186,7 +192,8 @@ static std::string resolveUrl(const std::string& base, const std::string& rel) {
 }
 
 // Case-insensitive check that `hay` contains `needle` at `pos`.
-static bool matchesAt(const std::string& hay, std::size_t pos, std::string_view needle) {
+// `needle` must be lowercase.
+static bool matchesAt(std::string_view hay, std::size_t pos, std::string_view needle) {
     if (pos + needle.size() > hay.size()) return false;
     for (std::size_t i = 0; i < needle.size(); ++i) {
         char a = hay[pos + i], b = needle[i];
@@ -194,6 +201,85 @@ static bool matchesAt(const std::string& hay, std::size_t pos, std::string_view 
         if (a != b) return false;
     }
     return true;
+}
+
+// ── HTML character references in URLs ────────────────────────────────────────
+//
+// Markup escapes '&' in links as "&amp;", so the href in
+//   <a href="/list?a=1&amp;b=2">
+// is the URL "/list?a=1&b=2".  Taking it literally requests a different URL;
+// worse, a server that echoes the request back into its links escapes the
+// literal "&amp;" again, so every hop mints a new "&amp;amp;amp;..." variant
+// of the same page that dedup can never catch (a spider trap).  Links are
+// therefore decoded the way a browser does.  Only references to ASCII
+// characters are decoded; a non-ASCII one is left as written, as before.
+
+/// Value of the character reference body `ref` ("amp", "#38", "#x26"), or -1.
+static int charRefValue(std::string_view ref) {
+    if (ref == "amp"  || ref == "AMP")  return '&';
+    if (ref == "quot" || ref == "QUOT") return '"';
+    if (ref == "lt"   || ref == "LT")   return '<';
+    if (ref == "gt"   || ref == "GT")   return '>';
+    if (ref == "apos")                  return '\'';
+    if (ref.size() < 2 || ref[0] != '#') return -1;
+
+    const bool hex = ref[1] == 'x' || ref[1] == 'X';
+    std::string_view digits = ref.substr(hex ? 2 : 1);
+    if (digits.empty() || digits.size() > 6) return -1;
+    int v = 0;
+    for (char c : digits) {
+        int d;
+        if (c >= '0' && c <= '9')                d = c - '0';
+        else if (hex && c >= 'a' && c <= 'f')    d = c - 'a' + 10;
+        else if (hex && c >= 'A' && c <= 'F')    d = c - 'A' + 10;
+        else return -1;
+        v = v * (hex ? 16 : 10) + d;
+    }
+    return v;
+}
+
+/// Decode character references to printable ASCII, tab, LF and CR.
+/// Anything else (other control characters, non-ASCII) stays as written.
+static std::string decodeCharRefs(std::string_view s) {
+    if (s.find('&') == std::string_view::npos) return std::string(s);
+    std::string out;
+    out.reserve(s.size());
+    for (std::size_t i = 0; i < s.size();) {
+        if (s[i] == '&') {
+            // The longest reference decoded is "&#x0000XX;": look no further,
+            // so a run of bare '&'s costs linear time, not quadratic.
+            const std::size_t semi = s.substr(0, i + 10).find(';', i + 1);
+            if (semi != std::string_view::npos) {
+                const int v = charRefValue(s.substr(i + 1, semi - i - 1));
+                if ((v >= 0x20 && v < 0x7F) || v == '\t' || v == '\n' || v == '\r') {
+                    out.push_back(static_cast<char>(v));
+                    i = semi + 1;
+                    continue;
+                }
+            }
+        }
+        out.push_back(s[i++]);
+    }
+    return out;
+}
+
+/// Clean an href/src attribute value the way a browser does before parsing it
+/// as a URL: decode character references, strip leading and trailing
+/// whitespace/control characters, and drop every tab, LF and CR.
+///
+/// Dropping line breaks also keeps the store intact: a URL containing a raw
+/// newline would be written to a chunk as two lines and read back as two
+/// different (bogus) URLs.
+static std::string cleanAttributeUrl(std::string_view raw) {
+    std::string v = decodeCharRefs(raw);
+    std::size_t b = 0, e = v.size();
+    while (b < e && static_cast<unsigned char>(v[b])     <= 0x20) ++b;
+    while (e > b && static_cast<unsigned char>(v[e - 1]) <= 0x20) --e;
+    std::string out;
+    out.reserve(e - b);
+    for (std::size_t i = b; i < e; ++i)
+        if (v[i] != '\t' && v[i] != '\n' && v[i] != '\r') out.push_back(v[i]);
+    return out;
 }
 
 // URL extraction is a hand-written linear scan rather than std::regex.
@@ -205,7 +291,8 @@ static bool matchesAt(const std::string& hay, std::size_t pos, std::string_view 
 // pattern's [^"']+ accepts whitespace, so only a quote terminates a match and
 // injecting one would corrupt the markup.  A scanner has no recursion at all,
 // takes an explicit length cap, and is considerably faster.
-static UrlSet extractUrls(const std::string& raw, const std::string& baseUrl) {
+static UrlSet extractUrls(const std::string& raw, const std::string& baseUrl,
+                          bool truncated = false) {
     UrlSet urls;
 
     // Non-ASCII and NUL bytes become spaces: the old icase regex passed them to
@@ -233,7 +320,8 @@ static UrlSet extractUrls(const std::string& raw, const std::string& baseUrl) {
             std::size_t len = close - v - 1;
             i = close;                                     // resume after the value
             if (len == 0 || len > MAX_URL_LEN) continue;
-            std::string resolved = resolveUrl(baseUrl, html.substr(v + 1, len));
+            std::string value    = cleanAttributeUrl(std::string_view(html).substr(v + 1, len));
+            std::string resolved = resolveUrl(baseUrl, value);
             if (isValidHttpUrl(resolved)) urls.insert(std::move(resolved));
         }
     }
@@ -249,6 +337,15 @@ static UrlSet extractUrls(const std::string& raw, const std::string& baseUrl) {
         return c == '.' || c == ',' || c == ';' || c == ':' || c == '!' ||
                c == '?' || c == ')' || c == '\'' || c == '"';
     };
+    // Escaped markup such as  &lt;a href=&quot;https://x/&quot;&gt;  ends a
+    // URL exactly where the unescaped quote or bracket would have.
+    auto isEscapedTerminator = [](std::string_view s, std::size_t pos) {
+        for (std::string_view e : {"&quot;", "&lt;", "&gt;", "&#34;", "&#39;", "&#60;", "&#62;",
+                                   "&#x22;", "&#x27;", "&#x3c;", "&#x3e;", "&apos;"})
+            if (matchesAt(s, pos, e)) return true;
+        return false;
+    };
+    const std::string_view view(html);
     for (std::size_t i = 0; i < html.size(); ++i) {
         if (html[i] != 'h' && html[i] != 'H') continue;
         std::size_t schemeLen = 0;
@@ -257,14 +354,31 @@ static UrlSet extractUrls(const std::string& raw, const std::string& baseUrl) {
         else continue;
 
         std::size_t j = i + schemeLen;
-        while (j < html.size() && !isTerminator(html[j])) ++j;
-        std::size_t end = j;
-        while (end > i + schemeLen && isTrailingPunct(html[end - 1])) --end;
+        while (j < html.size() && !isTerminator(html[j]) &&
+               !(html[j] == '&' && isEscapedTerminator(view, j)))
+            ++j;
 
-        std::size_t len = end - i;
-        if (len <= schemeLen || len > MAX_URL_LEN) { i = j; continue; }
-        std::string u = normalizeScheme(html.substr(i, len));
-        if (isValidHttpUrl(u)) urls.insert(std::move(u));
+        // A body cut off at MAX_BODY_BYTES may end mid-URL; that tail is not
+        // the URL the page linked to.
+        if (truncated && j == html.size()) break;
+
+        std::size_t rawLen = j - i;
+        if (rawLen <= schemeLen || rawLen > MAX_URL_LEN) { i = j; continue; }
+
+        // Raw whitespace already ended the scan, so any tab/LF/CR here came
+        // from a reference such as &#10;.  Drop it, as the attribute pass
+        // does, so both passes agree on the URL.
+        std::string u = decodeCharRefs(view.substr(i, rawLen));
+        std::erase_if(u, [](char c) { return c == '\t' || c == '\n' || c == '\r'; });
+        // A decoded reference may itself be a terminator (e.g. &#32;).
+        std::size_t end = schemeLen;
+        while (end < u.size() && !isTerminator(u[end])) ++end;
+        while (end > schemeLen && isTrailingPunct(u[end - 1])) --end;
+        if (end > schemeLen) {
+            u.resize(end);
+            u = normalizeScheme(std::move(u));
+            if (isValidHttpUrl(u)) urls.insert(std::move(u));
+        }
         i = j;                                             // resume past this URL
     }
 
@@ -273,50 +387,155 @@ static UrlSet extractUrls(const std::string& raw, const std::string& baseUrl) {
 
 // ── HTTP fetching ─────────────────────────────────────────────────────────────
 
-static size_t curlWrite(char* ptr, size_t size, size_t nmemb, std::string* out) {
-    out->append(ptr, size * nmemb);
-    return size * nmemb;
+/// Content types whose bodies cannot contain links worth following: images
+/// (except SVG, which is XML and can link), audio, video, fonts and compressed
+/// archives.  Their bodies are not downloaded; the URL is still recorded as
+/// visited.
+static bool isOpaqueBinaryType(std::string_view ct) {
+    std::string t;
+    for (char c : ct.substr(0, 64))
+        t.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+    auto starts = [&](std::string_view p) { return t.compare(0, p.size(), p) == 0; };
+    if (starts("image/")) return !starts("image/svg");
+    for (std::string_view p : {"video/", "audio/", "font/", "application/font-",
+                               "application/x-font-", "application/vnd.ms-fontobject",
+                               "application/zip", "application/gzip", "application/x-gzip",
+                               "application/x-tar", "application/x-7z-compressed",
+                               "application/x-rar", "application/vnd.rar",
+                               "application/x-bzip2", "application/x-xz", "application/zstd"})
+        if (starts(p)) return true;
+    return false;
 }
 
-static std::string fetchUrl(const std::string& url, long timeout = 10) {
+// Largest response body kept in memory.  Responses may arrive compressed, and
+// a small compressed body can inflate to gigabytes within the timeout; past
+// this size the transfer stops and links are taken from what arrived.
+static constexpr std::size_t MAX_BODY_BYTES = 64u << 20;
+
+struct FetchState {
+    CURL*       curl = nullptr;
+    std::string body;
+    std::string skippedType;   // set when the body was refused
+    bool        truncated = false;
+};
+
+static size_t curlWrite(char* ptr, size_t size, size_t nmemb, void* userdata) {
+    auto* st = static_cast<FetchState*>(userdata);
+    // The type is known once the final response's headers have arrived.
+    char* ct = nullptr;
+    if (curl_easy_getinfo(st->curl, CURLINFO_CONTENT_TYPE, &ct) == CURLE_OK && ct &&
+        isOpaqueBinaryType(ct)) {
+        st->skippedType = ct;
+        return 0;   // abort the transfer
+    }
+    const std::size_t n = size * nmemb;
+    if (st->body.size() + n > MAX_BODY_BYTES) {
+        st->body.append(ptr, MAX_BODY_BYTES - st->body.size());
+        st->truncated = true;
+        return 0;   // abort the transfer
+    }
+    st->body.append(ptr, n);
+    return n;
+}
+
+/// One libcurl handle per worker thread, reused for every fetch so that
+/// connections, DNS lookups and TLS sessions are kept between requests to the
+/// same host instead of being rebuilt from scratch each time.
+struct ThreadCurl {
+    CURL* h = curl_easy_init();
+    ~ThreadCurl() { if (h) curl_easy_cleanup(h); }
+};
+
+struct FetchOutcome {
+    std::string body;          // empty on error
+    std::string skippedType;   // non-empty when the body was not downloaded
+    bool        truncated = false;   // body is the first MAX_BODY_BYTES only
+};
+
+static FetchOutcome fetchUrl(const std::string& url, long timeout = 10) {
     // Skip malformed, empty, or non-http(s) URLs before touching libcurl.
-    if (!isValidHttpUrl(url)) return "";
+    if (!isValidHttpUrl(url)) return {};
 
-    CURL* curl = curl_easy_init();
-    if (!curl) return "";
+    thread_local ThreadCurl tc;
+    CURL* curl = tc.h;
+    if (!curl) return {};
 
-    std::string response;
-    curl_easy_setopt(curl, CURLOPT_URL,           url.c_str());
-    curl_easy_setopt(curl, CURLOPT_USERAGENT,     USER_AGENT.c_str());
-    curl_easy_setopt(curl, CURLOPT_TIMEOUT,       timeout);
+    // Reset every option to its default; the connection cache survives.
+    curl_easy_reset(curl);
+
+    FetchState st;
+    st.curl = curl;
+    curl_easy_setopt(curl, CURLOPT_URL,            url.c_str());
+    curl_easy_setopt(curl, CURLOPT_USERAGENT,      USER_AGENT.c_str());
+    curl_easy_setopt(curl, CURLOPT_TIMEOUT,        timeout);
     curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
-    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, curlWrite);
-    curl_easy_setopt(curl, CURLOPT_WRITEDATA,     &response);
+    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION,  curlWrite);
+    curl_easy_setopt(curl, CURLOPT_WRITEDATA,      &st);
+    // Signals are not thread-safe; timeouts must not rely on them.
+    curl_easy_setopt(curl, CURLOPT_NOSIGNAL,       1L);
+    // Accept every encoding libcurl can decode (gzip, br, zstd...): the body
+    // handed to us is identical, it just crosses the network compressed.
+    curl_easy_setopt(curl, CURLOPT_ACCEPT_ENCODING, "");
 
     CURLcode res = curl_easy_perform(curl);
-    curl_easy_cleanup(curl);
 
-    if (res != CURLE_OK) {
-        std::cerr << "    Error fetching " << url << ": "
-                  << curl_easy_strerror(res) << '\n';
-        return "";
+    if (!st.skippedType.empty()) return {"", std::move(st.skippedType)};
+    if (st.truncated) {
+        std::string msg = "    Body of " + url + " exceeds " + std::to_string(MAX_BODY_BYTES >> 20) +
+                          " MB; using the first " + std::to_string(MAX_BODY_BYTES >> 20) + " MB\n";
+        std::cerr << msg;
+        return {std::move(st.body), "", true};
     }
-    return response;
+    if (res != CURLE_OK) {
+        std::string msg = "    Error fetching " + url + ": " + curl_easy_strerror(res) + '\n';
+        std::cerr << msg;
+        return {};
+    }
+    return {std::move(st.body), ""};
 }
+
+// ── Crawl pipeline ────────────────────────────────────────────────────────────
+
+struct FetchResult {
+    std::string url;
+    UrlSet      found;
+    std::string skippedType;
+};
+
+/// Finished fetches, handed from the workers to the main thread.
+class ResultQueue {
+public:
+    void push(FetchResult r) {
+        { std::lock_guard lk(mu_); q_.push_back(std::move(r)); }
+        cv_.notify_one();
+    }
+    FetchResult pop() {
+        std::unique_lock lk(mu_);
+        cv_.wait(lk, [this] { return !q_.empty(); });
+        FetchResult r = std::move(q_.front());
+        q_.pop_front();
+        return r;
+    }
+
+private:
+    std::mutex              mu_;
+    std::condition_variable cv_;
+    std::deque<FetchResult> q_;
+};
 
 // ── Scraper ───────────────────────────────────────────────────────────────────
 
 struct ScrapeResult {
-    std::string startUrl;
-    double      totalTime     = 0.0;
-    int         pagesScraped  = 0;
-    int         urlsFound     = 0;
-    size_t      visitedCount  = 0;
-    size_t      queueRemaining = 0;
+    std::string  startUrl;
+    double       totalTime     = 0.0;
+    std::int64_t pagesScraped  = 0;
+    std::int64_t urlsFound     = 0;
+    size_t       visitedCount  = 0;
+    size_t       queueRemaining = 0;
 };
 
-static ScrapeResult scrape(const std::string& startUrl, int maxPages,
-                            bool resume, int numWorkers, double maxSeconds) {
+static ScrapeResult scrape(const std::string& startUrl, std::int64_t maxPages,
+                           bool resume, int numWorkers, double maxSeconds) {
     // For fresh starts, discard the entire chunk store.
     if (!resume) {
         std::error_code ec;
@@ -331,13 +550,14 @@ static ScrapeResult scrape(const std::string& startUrl, int maxPages,
         std::chrono::steady_clock::now() - tLoad).count();
     std::cout << "Loaded URL store in " << loadSecs << "s: "
               << store.visitedCount() << " visited, "
-              << store.pendingCount() << " pending\n";
+              << store.pendingCount() << " pending ("
+              << store.queueChunksWithPending() << " queue chunks with pending URLs)\n";
 
-    int         pagesScraped    = 0;
-    int         urlsFound       = 0;
-    double      originalElapsed = 0.0;
-    std::string actualStartUrl  = startUrl;
-    size_t      visitedCount    = store.visitedCount();
+    std::int64_t pagesScraped    = 0;
+    std::int64_t urlsFound       = 0;
+    double       originalElapsed = 0.0;
+    std::string  actualStartUrl  = startUrl;
+    size_t       visitedCount    = store.visitedCount();
 
     if (resume) {
         if (fs::exists(STATE_FILE)) {
@@ -347,6 +567,7 @@ static ScrapeResult scrape(const std::string& startUrl, int maxPages,
             std::cout << "Resuming from saved state: " << STATE_FILE << '\n'
                       << std::string(80, '-') << '\n';
 
+            int stateVersion = 1;
             std::string line;
             while (std::getline(sf, line)) {
                 if (line.empty()) continue;
@@ -356,16 +577,29 @@ static ScrapeResult scrape(const std::string& startUrl, int maxPages,
                 std::string val = line.substr(sp + 1);
                 try {
                     if      (key == "start_url")     actualStartUrl  = val;
-                    else if (key == "pages_scraped") pagesScraped    = std::stoi(val);
-                    else if (key == "urls_found")    urlsFound       = std::stoi(val);
+                    else if (key == "pages_scraped") pagesScraped    = std::stoll(val);
+                    else if (key == "urls_found")    urlsFound       = std::stoll(val);
                     else if (key == "elapsed_time")  originalElapsed = std::stod(val);
+                    else if (key == "state_version") stateVersion    = std::stoi(val);
                 } catch (const std::exception& e) {
                     std::cerr << "  Warning: bad value for key '" << key
                               << "': " << e.what() << " (skipping)\n";
                 }
             }
+            if (stateVersion < 2) {
+                // Written by the 32-bit counters; recover the real count.
+                std::int64_t fixed = static_cast<std::uint32_t>(urlsFound);
+                if (pagesScraped >= LEGACY_URLS_FOUND_WRAPPED_AT_PAGES) fixed += std::int64_t{1} << 32;
+                if (fixed != urlsFound) {
+                    std::cout << "  Legacy state file: urls_found " << urlsFound
+                              << " was a wrapped 32-bit counter; corrected to " << fixed << '\n';
+                    urlsFound = fixed;
+                }
+            }
 
-            maxPages = pagesScraped + maxPages;
+            // Saturate rather than overflow on an absurd --max-pages.
+            const std::int64_t room = INT64_MAX - std::max<std::int64_t>(pagesScraped, 0);
+            maxPages = (maxPages > room) ? INT64_MAX : pagesScraped + maxPages;
             std::cout << "  Previous start URL: "    << actualStartUrl << '\n'
                       << "  Pages already scraped: " << pagesScraped   << '\n'
                       << "  URLs visited: "          << visitedCount   << '\n'
@@ -409,11 +643,14 @@ static ScrapeResult scrape(const std::string& startUrl, int maxPages,
     //      re-seed it and the crawl restarts instead of idling forever.
     //   2. The crawl genuinely exhausted every URL reachable from the start URL,
     //      in which case the start URL is already recorded and we only warn.
-    ThreadPool pool(numWorkers);
 
-    const int runStart  = pagesScraped;
-    const int runTarget = maxPages - runStart;
-    ProgressBar pbar(static_cast<std::size_t>(runTarget), "Scraping");
+    // Declared before the pool so it outlives every worker task.
+    ResultQueue results;
+    ThreadPool  pool(static_cast<size_t>(numWorkers));
+
+    const std::int64_t runStart  = pagesScraped;
+    const std::int64_t runTarget = maxPages - runStart;
+    ProgressBar pbar(static_cast<std::size_t>(std::max<std::int64_t>(runTarget, 0)), "Scraping");
 
     // Work waiting to be crawled in this run.  Pending URLs stream in from the
     // committed chunks one chunk at a time, so the full frontier (tens of
@@ -438,71 +675,104 @@ static ScrapeResult scrape(const std::string& startUrl, int maxPages,
         return false;
     };
 
-    // Crawl up to numWorkers URLs from the front of `work`.
-    auto crawlBatch = [&] {
-        std::vector<std::string> batch;
-        while (!work.empty() && static_cast<int>(batch.size()) < numWorkers) {
+    // ── Fetch pipeline ───────────────────────────────────────────────────────
+    //
+    // Up to numWorkers fetches are in flight at all times: as soon as one
+    // finishes, the next URL starts.  (Fetching in lockstep batches instead
+    // left every worker idle until the slowest page of its batch -- often a
+    // 10 s timeout -- had finished.)  Results are applied to the store on this
+    // thread only, so the store needs no locking.
+    std::size_t inFlight = 0;
+    UrlSet      inFlightUrls;
+
+    auto mayStartMore = [&] {
+        return elapsed() <= maxSeconds &&
+               pagesScraped + static_cast<std::int64_t>(inFlight) < maxPages;
+    };
+
+    auto dispatch = [&] {
+        while (inFlight < static_cast<std::size_t>(numWorkers) && !work.empty() && mayStartMore()) {
             std::string url = std::move(work.front());
             work.pop_front();
-            if (store.isVisited(url)) continue;   // already done in an earlier run
-            batch.push_back(std::move(url));
-        }
-        if (batch.empty()) return;
-
-        using Result = std::pair<std::string, UrlSet>;
-        std::vector<std::future<Result>> futures;
-        futures.reserve(batch.size());
-        for (auto& url : batch) {
-            futures.push_back(pool.submit([u = url]() -> Result {
-                std::string html = fetchUrl(u);
-                if (html.empty()) return {u, {}};
-                return {u, extractUrls(html, u)};
-            }));
-        }
-
-        for (auto& fut : futures) {
-            auto [url, found] = fut.get();
-            store.markVisited(url);
-            ++pagesScraped;
-            ++visitedCount;
-
-            double totalElapsed = originalElapsed + elapsed();
-            std::cout << '[' << pagesScraped << "] Scraped: " << url << '\n';
-
-            urlsFound += static_cast<int>(found.size());
-            size_t newCount = 0;
-            for (const auto& u : found) {
-                if (store.addDiscovered(u)) {
-                    ++newCount;
-                    // Persisted regardless; only queue it in memory while the
-                    // in-flight buffer is small, so RAM stays bounded.
-                    if (work.size() < MAX_INFLIGHT_WORK) work.push_back(u);
+            if (store.isVisited(url)) continue;        // already done in an earlier run
+            if (!inFlightUrls.insert(url).second) continue;   // being fetched right now
+            ++inFlight;
+            pool.post([&results, u = std::move(url)]() mutable {
+                FetchResult r;
+                try {
+                    FetchOutcome o = fetchUrl(u);
+                    if (!o.body.empty()) r.found = extractUrls(o.body, u, o.truncated);
+                    r.skippedType = std::move(o.skippedType);
+                } catch (const std::exception& e) {
+                    std::cerr << "    Error processing " + u + ": " + e.what() + '\n';
                 }
-            }
-            std::cout << "  Found " << found.size() << " URLs (" << newCount << " new)\n"
-                      << "  In-flight queue: " << work.size()
-                      << ", Visited: " << visitedCount << '\n'
-                      << "  Elapsed time: " << totalElapsed << "s\n";
-
-            pbar.update(static_cast<std::size_t>(pagesScraped - runStart));
+                r.url = std::move(u);
+                results.push(std::move(r));
+            });
         }
     };
 
-    // Pass 1: drain the committed backlog, crawling as it streams in.
+    auto process = [&](FetchResult r) {
+        --inFlight;
+        inFlightUrls.erase(r.url);
+        store.markVisited(r.url);
+        ++pagesScraped;
+        ++visitedCount;
+
+        double totalElapsed = originalElapsed + elapsed();
+        std::cout << '[' << pagesScraped << "] Scraped: " << r.url << '\n';
+        if (!r.skippedType.empty())
+            std::cout << "  Body not downloaded (" << r.skippedType << ")\n";
+
+        urlsFound += static_cast<std::int64_t>(r.found.size());
+        size_t newCount = 0;
+        for (const auto& u : r.found) {
+            if (store.addDiscovered(u)) {
+                ++newCount;
+                // Persisted regardless; only queue it in memory while the
+                // in-flight buffer is small, so RAM stays bounded.
+                if (work.size() < MAX_INFLIGHT_WORK) work.push_back(u);
+            }
+        }
+        std::cout << "  Found " << r.found.size() << " URLs (" << newCount << " new)\n"
+                  << "  In-flight queue: " << work.size()
+                  << ", Visited: " << visitedCount << '\n'
+                  << "  Elapsed time: " << totalElapsed << "s\n";
+
+        pbar.update(static_cast<std::size_t>(pagesScraped - runStart));
+    };
+
+    // Apply up to `n` finished fetches, keeping the workers busy throughout.
+    auto pump = [&](std::size_t n) {
+        for (std::size_t done = 0; done < n; ++done) {
+            dispatch();
+            if (inFlight == 0) break;
+            process(results.pop());
+        }
+        dispatch();
+    };
+
+    const auto batch = static_cast<std::size_t>(numWorkers);
+
+    // Pass 1: drain the committed backlog, crawling as it streams in.  One
+    // backlog URL joins the queue per `batch` pages crawled, as before.
     store.forEachPending([&](const std::string& u) {
         work.push_back(u);
-        if (static_cast<int>(work.size()) >= numWorkers) {
-            crawlBatch();
+        if (work.size() >= batch) {
+            pump(batch);
             if (limitsReached()) { limitHit = true; return false; }
         }
         return true;
     });
 
     // Pass 2: whatever is left in memory, including this run's discoveries.
-    while (!limitHit && !work.empty()) {
-        crawlBatch();
+    while (!limitHit && (!work.empty() || inFlight > 0)) {
+        pump(batch);
         if (limitsReached()) { limitHit = true; break; }
     }
+
+    // Fetches already started are finished and recorded, never thrown away.
+    while (inFlight > 0) process(results.pop());
 
     pbar.finish(static_cast<std::size_t>(pagesScraped - runStart));
 
@@ -524,10 +794,11 @@ static ScrapeResult scrape(const std::string& startUrl, int maxPages,
         fs::create_directories(STATE_DIR);
         std::ofstream f(STATE_FILE);
         if (!f) throw std::runtime_error("cannot write state file");
-        f << "start_url "    << actualStartUrl << '\n'
-          << "pages_scraped " << pagesScraped  << '\n'
-          << "urls_found "    << urlsFound     << '\n'
-          << "elapsed_time "  << std::fixed    << totalTime << '\n';
+        f << "start_url "     << actualStartUrl << '\n'
+          << "pages_scraped " << pagesScraped   << '\n'
+          << "urls_found "    << urlsFound      << '\n'
+          << "elapsed_time "  << std::fixed     << totalTime << '\n'
+          << "state_version " << STATE_VERSION  << '\n';
         std::cout << "  Metadata saved to " << STATE_FILE << '\n';
     }
 
@@ -550,12 +821,12 @@ int main(int argc, char* argv[]) {
         "https://en.wikipedia.org/wiki/Main_Page";
 
     std::vector<std::string> args(argv + 1, argv + argc);
-    bool        resume     = false;
-    bool        useWiki    = false;
-    int         maxPages   = 100;
-    int         numWorkers = 5;
-    double      maxSeconds = DEFAULT_MAX_EXECUTION_TIME;
-    std::string startUrl;
+    bool         resume     = false;
+    bool         useWiki    = false;
+    std::int64_t maxPages   = 100;
+    int          numWorkers = 5;
+    double       maxSeconds = DEFAULT_MAX_EXECUTION_TIME;
+    std::string  startUrl;
 
     for (size_t i = 0; i < args.size(); ++i) {
         const auto& a = args[i];
@@ -589,11 +860,16 @@ int main(int argc, char* argv[]) {
                 if (v > 0) maxSeconds = v;
             } catch (...) {}
         } else if (!a.empty() && a[0] != '-') {
-            bool isNumber = std::all_of(a.begin(), a.end(), ::isdigit);
-            if (isNumber) maxPages = std::stoi(a);
-            else          startUrl = a;
+            bool isNumber = std::all_of(a.begin(), a.end(),
+                                        [](unsigned char c) { return c >= '0' && c <= '9'; });
+            if (isNumber) {
+                try { maxPages = std::stoll(a); } catch (...) {}
+            } else {
+                startUrl = a;
+            }
         }
     }
+    numWorkers = std::max(numWorkers, 1);
 
     if (useWiki) {
         startUrl = WIKIPEDIA_URL;
