@@ -47,11 +47,42 @@ jobs:
       actions: write   # required to dispatch the successor run
 
     steps:
+      # The checkout needs room for urls/ twice (working tree + .git), and the
+      # store grows every run.  Hosted runners ship ~30 GB of preinstalled SDKs
+      # this job never uses, so delete some of them when space is short.
+      - name: Make room for the checkout
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          store_kb=$(gh api "repos/$GITHUB_REPOSITORY/git/trees/$GITHUB_REF_NAME?recursive=1" \
+                       --jq '[.tree[] | select(.type == "blob") | .size] | add / 1024 | floor' 2>/dev/null || true)
+          ws="$GITHUB_WORKSPACE"; [ -d "$ws" ] || ws=/
+          avail_kb=$(df --output=avail -k "$ws" | tail -n 1)
+          if [ -n "$store_kb" ]; then
+            need_kb=$(( store_kb * 2 + 4 * 1024 * 1024 ))
+          else
+            need_kb=$(( 1 << 62 ))   # size unknown: free space to be safe
+          fi
+          echo "repository files: ${store_kb:-unknown} KB, free: $avail_kb KB"
+          if [ "$avail_kb" -lt "$need_kb" ]; then
+            echo "Freeing disk space"
+            sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup \
+                        /opt/hostedtoolcache/CodeQL /usr/share/swift || true
+          fi
+          df -h "$ws"
+
       # The full checkout is the crawl state: urls/ holds every known URL as
       # immutable zip chunks.  depth=1 keeps the clone to the current tree only.
+      #
+      # ref: check out the branch tip when the job starts, not the commit that
+      # triggered the run.  A run that waited in the concurrency queue (the
+      # watchdog cron, typically) was triggered before the previous run pushed;
+      # starting from that stale commit it would miss the previous run's
+      # chunks, write its own under the same names, and overwrite them on push.
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
         with:
+          ref: ${{ github.ref }}
           fetch-depth: 1
 
       # Used by the chaining step to detect a crash-loop (see below).
@@ -71,9 +102,33 @@ jobs:
           v=$(ls urls/visited/*.zip 2>/dev/null | wc -l)
           q=$(ls urls/queue/*.zip 2>/dev/null | wc -l)
           echo "visited chunks: $v   queue chunks: $q   on disk: $(du -sh urls 2>/dev/null | cut -f1)"
+          echo "commit: $(git rev-parse --short HEAD)   free disk: $(df -h --output=avail . | tail -n 1)"
           if [ "$v" -eq 0 ] && [ "$q" -eq 0 ]; then
             echo "::warning::No URL chunks in the checkout; the crawl will start from the seed URL."
           fi
+
+      # Chunks placed in urls-recovered/{queue,visited}/ -- for instance URLs
+      # restored from git history -- are appended to the store as its newest
+      # chunks.  They wait outside urls/ until a run imports them, so a run
+      # already in progress never mistakes them for files of its own.
+      - name: Import recovered chunks
+        run: |
+          if [ ! -d urls-recovered ]; then exit 0; fi
+          imported="$RUNNER_TEMP/imported-recovered.txt"
+          : > "$imported"
+          for kind in queue visited; do
+            [ -d "urls-recovered/$kind" ] || continue
+            for f in $(find "urls-recovered/$kind" -maxdepth 1 -name '*.zip' | sort); do
+              mkdir -p "urls/$kind"
+              last=$(find "urls/$kind" -maxdepth 1 -name '[0-9][0-9][0-9][0-9][0-9][0-9].zip' -printf '%f\n' | sort | tail -n 1)
+              next=0
+              if [ -n "$last" ]; then next=$(( 10#${last%.zip} + 1 )); fi
+              dest=$(printf 'urls/%s/%06d.zip' "$kind" "$next")
+              echo "  $f -> $dest"
+              mv "$f" "$dest"
+              printf '%s\t%s\n' "$f" "$dest" >> "$imported"
+            done
+          done
 
       # There is no cache and no database: the repository IS the state.  The
       # scraper loads every chunk, crawls, and writes only NEW chunks.
@@ -96,8 +151,9 @@ jobs:
       # Chunks are immutable once committed, so a run only ever ADDS files.
       # Guard that invariant here: if a tracked chunk was modified or deleted,
       # something is wrong and committing it would corrupt the store.
+      # A reset run replaces the whole store on purpose, so it is exempt.
       - name: Verify chunk immutability
-        if: always() && steps.scrape.outcome == 'success'
+        if: always() && steps.scrape.outcome == 'success' && inputs.reset != true
         run: |
           changed=$(git diff --name-only --diff-filter=MD -- urls/ | head -20)
           if [ -n "$changed" ]; then
@@ -117,28 +173,115 @@ jobs:
 
       - name: Commit and push results
         if: always()
+        env:
+          RESET: ${{ inputs.reset }}
+          SCRAPE_OUTCOME: ${{ steps.scrape.outcome }}
         run: |
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git config user.name "github-actions[bot]"
+
+          # A reset run deliberately replaces every chunk.  It may only publish
+          # a store it finished building: committing after a failed reset
+          # would delete the whole store.
+          reset=false
+          if [ "$RESET" = "true" ]; then
+            reset=true
+            if [ "$SCRAPE_OUTCOME" != "success" ]; then
+              echo "::error::The reset crawl did not succeed; leaving the existing store in place."
+              exit 1
+            fi
+            if [ -z "$(find urls -name '[0-9][0-9][0-9][0-9][0-9][0-9].zip' -print -quit 2>/dev/null)" ]; then
+              echo "::error::The reset crawl produced no chunks; leaving the existing store in place."
+              exit 1
+            fi
+          fi
+
+          # Keep a copy of everything this run produced.  If the push is
+          # rejected because the branch moved, the commit is rebuilt from this
+          # copy on top of the new tip.
+          out="$RUNNER_TEMP/run-output"
+          rm -rf "$out"
+          mkdir -p "$out"
+          if $reset; then
+            cp -a urls "$out/urls"
+            : > "$out/new-chunks.txt"
+          else
+            git ls-files --others --exclude-standard -- urls/ \
+              | grep -E '^urls/(queue|visited)/[0-9]{6}\.zip$' | sort > "$out/new-chunks.txt" || true
+          fi
+          while IFS= read -r f; do
+            mkdir -p "$out/$(dirname "$f")"
+            cp -p "$f" "$out/$f"
+          done < "$out/new-chunks.txt"
+          for f in state/scraper_state.dat scraper_results.txt; do
+            if [ -f "$f" ]; then
+              mkdir -p "$out/$(dirname "$f")"
+              cp -p "$f" "$out/$f"
+            fi
+          done
+          echo "New chunks to commit: $(wc -l < "$out/new-chunks.txt")"
+
+          imported="$RUNNER_TEMP/imported-recovered.txt"
           for attempt in 1 2 3; do
             git add state/scraper_state.dat scraper_results.txt
             git add -- urls/
+            # Recovered chunks this run imported now live in urls/.
+            if [ -s "$imported" ] && git ls-files --error-unmatch urls-recovered >/dev/null 2>&1; then
+              git add -A -- urls-recovered
+            fi
             if git diff --staged --quiet; then
               echo "No changes to commit"
               exit 0
             fi
-            git commit -m "chore: update scraper data [skip ci]"
+            # The store is append-only: never commit a change to a chunk that
+            # is already on the branch (unless this run is a reset).
+            clobbered=$(git diff --staged --name-only --diff-filter=MD -- urls/)
+            if ! $reset && [ -n "$clobbered" ]; then
+              echo "::error::Refusing to commit changes to existing chunks:"
+              echo "$clobbered"
+              exit 1
+            fi
+            git commit -q -m "chore: update scraper data [skip ci]"
             if git push origin "HEAD:$GITHUB_REF_NAME"; then
               echo "Pushed on attempt $attempt"
               exit 0
             fi
-            # A rebase is not dependable on a shallow clone, so re-anchor onto
-            # the new remote tip instead.  Because chunks are immutable and
-            # named by sequence, a concurrent run can only have ADDED files;
-            # our own new chunks stay untracked across the reset and re-commit.
-            echo "Push rejected; re-anchoring onto the current origin/$GITHUB_REF_NAME"
+
+            # Rebuild the commit on the new tip.  This run's chunks go after
+            # the newest chunk already there, so they keep their names unless
+            # another run added chunks meanwhile -- and nothing is overwritten.
+            echo "Push rejected; rebuilding this run's commit on the current origin/$GITHUB_REF_NAME"
             git fetch --depth=1 --no-tags origin "$GITHUB_REF_NAME"
-            git reset FETCH_HEAD
+            git reset -q --hard FETCH_HEAD
+            if $reset; then
+              rm -rf urls
+              cp -a "$out/urls" urls
+            fi
+            # A recovered chunk that is gone from the new tip was imported by
+            # another run already; do not add it a second time.
+            declare -A imported_elsewhere=()
+            if [ -s "$imported" ]; then
+              while IFS=$'\t' read -r orig dest; do
+                if [ -e "$orig" ]; then rm -f "$orig"; else imported_elsewhere[$dest]=1; fi
+              done < "$imported"
+            fi
+            while IFS= read -r f; do
+              if [ -n "${imported_elsewhere[$f]:-}" ]; then
+                echo "  $f: already imported by another run, dropped"
+                continue
+              fi
+              dir=$(dirname "$f")
+              mkdir -p "$dir"
+              last=$(find "$dir" -maxdepth 1 -name '[0-9][0-9][0-9][0-9][0-9][0-9].zip' -printf '%f\n' | sort | tail -n 1)
+              next=0
+              if [ -n "$last" ]; then next=$(( 10#${last%.zip} + 1 )); fi
+              dest=$(printf '%s/%06d.zip' "$dir" "$next")
+              if [ "$dest" != "$f" ]; then echo "  $f -> $dest"; fi
+              cp -p "$out/$f" "$dest"
+            done < "$out/new-chunks.txt"
+            for f in state/scraper_state.dat scraper_results.txt; do
+              if [ -f "$out/$f" ]; then cp -p "$out/$f" "$f"; fi
+            done
           done
           echo "::error::Failed to push results after 3 attempts"
           exit 1

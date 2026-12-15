@@ -17,3 +17,6 @@ Thumbs.db
 _codeql_detected_source_root
 
 # The URL store is tracked: urls/**/*.zip are the crawl state.
+# libzip writes a chunk to <name>.zip.XXXXXX and renames it; a crash can leave
+# that temporary file behind.
+/urls/*/*.zip.*
