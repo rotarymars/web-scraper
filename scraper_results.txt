@@ -1,7 +1,7 @@
 Web Scraper Results
 ================================================================================
 Start URL: https://en.wikipedia.org/wiki/Main_Page
-Total Time: 1.32705e+07 seconds
-Pages Scraped: 50946071
-Total URLs Found: 6604779764
-Unique URLs Visited: 46974769
+Total Time: 1.32772e+07 seconds
+Pages Scraped: 51046071
+Total URLs Found: 6661688609
+Unique URLs Visited: 47074769
